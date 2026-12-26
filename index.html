@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fahrplan</title>
+<style>
+/* E-Ink: reines Schwarz/Weiss, keine Animationen. Alter Browser: Tabellen statt Flex/Grid. */
+* { -webkit-box-sizing: border-box; box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; padding: 0.6em; background: #fff; color: #000; font-family: Arial, Helvetica, sans-serif; font-size: 20px; line-height: 1.3; }
+h1 { font-size: 1.3em; margin: 0; }
+h2 { font-size: 1.1em; margin: 0.9em 0 0.4em; }
+table { width: 100%; border-collapse: collapse; }
+td { padding: 0; vertical-align: middle; }
+input { width: 100%; font: inherit; color: #000; background: #fff; border: 2px solid #000; border-radius: 0; padding: 0.5em; margin: 0; -webkit-appearance: none; }
+button { font: inherit; color: #000; background: #fff; border: 2px solid #000; border-radius: 0; padding: 0.5em 0.3em; margin: 0; width: 100%; min-height: 2.6em; -webkit-appearance: none; }
+button.main { background: #000; color: #fff; font-weight: bold; font-size: 1.1em; }
+button.left { text-align: left; padding-left: 0.6em; padding-right: 0.6em; }
+.small { width: 3em; }
+.row { margin-top: 0.5em; }
+.gap td { padding-right: 0.3em; }
+.gap td:last-child { padding-right: 0; }
+.lab { width: 3.2em; font-weight: bold; }
+.center { text-align: center; }
+.conn { border: 2px solid #000; margin-top: 0.5em; }
+.conn button { border: 0; text-align: left; padding: 0.5em 0.6em; }
+.times { font-size: 1.35em; font-weight: bold; }
+.right { text-align: right; }
+.det { border-top: 2px solid #000; padding: 0.5em 0.6em; }
+.leg { padding: 0.4em 0; border-bottom: 1px solid #000; }
+.leg:last-child { border-bottom: 0; }
+.leg td { vertical-align: top; }
+.t { width: 6.2em; font-weight: bold; white-space: nowrap; }
+.p { width: 5em; text-align: right; white-space: nowrap; }
+.msg { border: 2px solid #000; padding: 0.6em; margin-top: 0.6em; }
+.foot { margin-top: 1em; font-size: 0.8em; }
+</style>
+</head>
+<body>
+<table><tr>
+  <td><h1>Fahrplan</h1></td>
+  <td class="small"><button id="fminus" type="button">A-</button></td>
+  <td class="small"><button id="fplus" type="button">A+</button></td>
+</tr></table>
+
+<form id="form" action="#">
+  <table class="row"><tr>
+    <td>
+      <table><tr><td class="lab">Von</td><td><input id="from" type="text" autocomplete="off" autocorrect="off"></td></tr></table>
+      <table class="row"><tr><td class="lab">Nach</td><td><input id="to" type="text" autocomplete="off" autocorrect="off"></td></tr></table>
+    </td>
+    <td class="small" style="padding-left:0.3em"><button id="swap" type="button" style="height:5.6em">Tau-<br>schen</button></td>
+  </tr></table>
+  <table class="row gap"><tr>
+    <td style="width:50%"><button id="mode" type="button"></button></td>
+    <td><button id="now" type="button">Jetzt</button></td>
+  </tr></table>
+  <div id="when" class="row center" style="font-weight:bold"></div>
+  <table class="row gap" style="table-layout:fixed"><tr>
+    <td><button type="button" data-min="-1440">-1 Tag</button></td>
+    <td><button type="button" data-min="-60">-1 Std</button></td>
+    <td><button type="button" data-min="-10">-10</button></td>
+    <td><button type="button" data-min="10">+10</button></td>
+    <td><button type="button" data-min="60">+1 Std</button></td>
+    <td><button type="button" data-min="1440">+1 Tag</button></td>
+  </tr></table>
+  <div class="row"><button class="main" type="submit">Verbindung suchen</button></div>
+</form>
+
+<div id="out"></div>
+<div id="favs"></div>
+<div class="foot">Daten: transport.opendata.ch. Ohne Gewähr.</div>
+
+<script>
+(function () {
+  'use strict';
+  // Bewusst nur ES5: der Browser des Tolino ist alt.
+  var API = 'https://transport.opendata.ch/v1/';
+  var DAYS = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
+  var when = null;        // Unix-Sekunden, null = jetzt
+  var arrival = false;
+  var size = 20;
+  var favs = [];
+  var reqId = 0;
+  var current = null;
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) { e.className = cls; }
+    if (text !== undefined && text !== null) { e.appendChild(document.createTextNode(text)); }
+    return e;
+  }
+  function clear(e) { while (e.firstChild) { e.removeChild(e.firstChild); } }
+  function trim(s) { return s.replace(/^\s+|\s+$/g, ''); }
+  function two(n) { return (n < 10 ? '0' : '') + n; }
+  function button(text, cls, fn) {
+    var b = el('button', cls, text);
+    b.type = 'button';
+    b.onclick = fn;
+    return b;
+  }
+  function load(key, def) {
+    try { var v = localStorage.getItem('fp_' + key); return v ? JSON.parse(v) : def; } catch (e) { return def; }
+  }
+  function save(key, v) {
+    try { localStorage.setItem('fp_' + key, JSON.stringify(v)); return true; } catch (e) { return false; }
+  }
+
+  // Schweizer Zeit selbst rechnen, da die Zeitzone des Geräts falsch sein kann.
+  function lastSunday(year, month) {
+    var d = new Date(Date.UTC(year, month + 1, 0, 1));
+    return d.getTime() - d.getUTCDay() * 86400000;
+  }
+  function swiss(sec) {
+    var ms = sec * 1000;
+    var y = new Date(ms).getUTCFullYear();
+    var summer = ms >= lastSunday(y, 2) && ms < lastSunday(y, 9);
+    return new Date(ms + (summer ? 2 : 1) * 3600000); // mit getUTC* lesen
+  }
+  function nowSec() { return Math.floor(new Date().getTime() / 1000); }
+  function clock(sec) { var d = swiss(sec); return two(d.getUTCHours()) + ':' + two(d.getUTCMinutes()); }
+  function isoDay(sec) { var d = swiss(sec); return d.getUTCFullYear() + '-' + two(d.getUTCMonth() + 1) + '-' + two(d.getUTCDate()); }
+  function dayText(sec) {
+    var d = swiss(sec);
+    return DAYS[d.getUTCDay()] + ' ' + d.getUTCDate() + '.' + (d.getUTCMonth() + 1) + '.';
+  }
+
+  function get(path, ok, fail) {
+    var x = new XMLHttpRequest(), done = false, timer;
+    function end(fn, arg) { if (!done) { done = true; clearTimeout(timer); fn(arg); } }
+    x.onreadystatechange = function () {
+      var data;
+      if (x.readyState !== 4) { return; }
+      if (x.status === 429) { end(fail, 'Zu viele Anfragen. Bitte später nochmals versuchen.'); return; }
+      if (x.status !== 200) {
+        end(fail, x.status ? 'Der Fahrplandienst meldet Fehler ' + x.status + '.' : 'Keine Verbindung zum Fahrplandienst. Ist das WLAN an?');
+        return;
+      }
+      try { data = JSON.parse(x.responseText); } catch (e) { end(fail, 'Unlesbare Antwort vom Fahrplandienst.'); return; }
+      end(ok, data);
+    };
+    timer = setTimeout(function () {
+      end(fail, 'Der Fahrplandienst antwortet nicht.');
+      x.abort();
+    }, 25000);
+    x.open('GET', API + path, true);
+    x.send();
+  }
+
+  function message(text) {
+    var o = $('out');
+    clear(o);
+    o.appendChild(el('div', 'msg', text));
+  }
+
+  function showWhen() {
+    $('mode').firstChild ? $('mode').firstChild.nodeValue = arrival ? 'Ankunft' : 'Abfahrt'
+                         : $('mode').appendChild(document.createTextNode(arrival ? 'Ankunft' : 'Abfahrt'));
+    clear($('when'));
+    $('when').appendChild(document.createTextNode(
+      (arrival ? 'Ankunft bis: ' : 'Abfahrt ab: ') + (when === null ? 'jetzt' : dayText(when) + ' ' + clock(when))));
+  }
+
+  function setHash(f, t) {
+    // Strecke steht in der Adresse: als Lesezeichen speicherbar.
+    try { history.replaceState(null, '', '#von=' + encodeURIComponent(f) + '&nach=' + encodeURIComponent(t)); } catch (e) {}
+  }
+  function readHash() {
+    var parts = location.hash.replace(/^#/, '').split('&'), r = {}, i, kv;
+    for (i = 0; i < parts.length; i++) {
+      kv = parts[i].split('=');
+      try { r[kv[0]] = decodeURIComponent(kv[1] || ''); } catch (e) {}
+    }
+    return r;
+  }
+
+  function search() {
+    var f = trim($('from').value), t = trim($('to').value), id, q, sec;
+    if (!f || !t) { message('Bitte Start und Ziel eingeben.'); return; }
+    $('from').blur(); $('to').blur();
+    setHash(f, t);
+    sec = when === null ? nowSec() : when;
+    q = 'connections?from=' + encodeURIComponent(f) + '&to=' + encodeURIComponent(t) + '&limit=5';
+    if (when !== null || arrival) {
+      q += '&date=' + isoDay(sec) + '&time=' + clock(sec) + (arrival ? '&isArrivalTime=1' : '');
+    }
+    id = ++reqId;
+    message('Suche läuft ...');
+    get(q, function (d) {
+      if (id === reqId) { render(d.connections || [], f, t); }
+    }, function (m) {
+      if (id === reqId) { message(m); }
+    });
+  }
+
+  function timeOf(stop, which) {
+    return clock(stop[which + 'Timestamp']) + (stop.delay > 0 ? ' +' + stop.delay : '');
+  }
+  function platform(stop) {
+    var p = (stop.prognosis && stop.prognosis.platform) || stop.platform;
+    return p ? (/^\d/.test(p) ? 'Gl. ' : 'Kante ') + p : '';
+  }
+  function duration(s) {
+    var m = /^(\d+)d(\d+):(\d+)/.exec(s || ''), h;
+    if (!m) { return ''; }
+    h = Number(m[1]) * 24 + Number(m[2]);
+    return (h ? h + ' Std ' : '') + Number(m[3]) + ' Min';
+  }
+  function lineName(j) {
+    var c = j.category || '', n = (j.number || '').replace(/^0+(?=\d)/, '');
+    return trim(c + ' ' + n) || j.name || 'Fahrt';
+  }
+
+  function stopRow(stop, which) {
+    var tb = el('table'), tr = tb.insertRow(-1), c;
+    c = tr.insertCell(-1); c.className = 't'; c.appendChild(document.createTextNode(timeOf(stop, which)));
+    c = tr.insertCell(-1); c.appendChild(document.createTextNode(stop.station.name || ''));
+    c = tr.insertCell(-1); c.className = 'p'; c.appendChild(document.createTextNode(platform(stop)));
+    return tb;
+  }
+
+  function details(c) {
+    var box = el('div', 'det'), i, s, leg, mins;
+    for (i = 0; i < c.sections.length; i++) {
+      s = c.sections[i];
+      leg = el('div', 'leg');
+      if (s.journey) {
+        leg.appendChild(stopRow(s.departure, 'departure'));
+        leg.appendChild(el('div', '', lineName(s.journey) + (s.journey.to ? ' Richtung ' + s.journey.to : '')));
+        leg.appendChild(stopRow(s.arrival, 'arrival'));
+      } else {
+        mins = s.walk && s.walk.duration ? Math.round(s.walk.duration / 60) : 0;
+        leg.appendChild(el('div', '', 'Fussweg' + (mins ? ' ' + mins + ' Min' : '') +
+          (s.arrival && s.arrival.station && s.arrival.station.name ? ' bis ' + s.arrival.station.name : '')));
+      }
+      box.appendChild(leg);
+    }
+    return box;
+  }
+
+  function connection(c) {
+    var box = el('div', 'conn'), b = button(null, '', null), tb = el('table'), tr, cell, lines = [], i, det = null;
+    for (i = 0; i < c.sections.length; i++) {
+      if (c.sections[i].journey) { lines.push(lineName(c.sections[i].journey)); }
+    }
+    tr = tb.insertRow(-1);
+    cell = tr.insertCell(-1); cell.className = 'times';
+    cell.appendChild(document.createTextNode(timeOf(c.from, 'departure') + ' - ' + timeOf(c.to, 'arrival')));
+    cell = tr.insertCell(-1); cell.className = 'right';
+    cell.appendChild(document.createTextNode(platform(c.from)));
+    b.appendChild(tb);
+    b.appendChild(el('div', '', duration(c.duration) + ', ' +
+      (c.transfers ? c.transfers + 'x umsteigen' : 'direkt')));
+    b.appendChild(el('div', '', lines.join(', ') || 'Fussweg'));
+    b.onclick = function () {
+      if (det) { box.removeChild(det); det = null; } else { det = details(c); box.appendChild(det); }
+    };
+    box.appendChild(b);
+    return box;
+  }
+
+  function shift(sec) { when = sec; arrival = false; showWhen(); search(); }
+
+  function render(list, f, t) {
+    var o = $('out'), i, tb, tr, first, last;
+    clear(o);
+    if (!list.length) {
+      message('Keine Verbindung gefunden. Stimmen die Haltestellen?');
+      o.appendChild(fixRow());
+      return;
+    }
+    first = list[0]; last = list[list.length - 1];
+    current = [first.from.station.name || f, first.to.station.name || t];
+    o.appendChild(el('h2', '', current[0] + ' - ' + current[1]));
+    o.appendChild(el('div', '', dayText(first.from.departureTimestamp) + ' (antippen für Details)'));
+    for (i = 0; i < list.length; i++) { o.appendChild(connection(list[i])); }
+    tb = el('table', 'row gap'); tr = tb.insertRow(-1);
+    tr.insertCell(-1).appendChild(button('1 Std früher', '', function () { shift(first.from.departureTimestamp - 3600); }));
+    tr.insertCell(-1).appendChild(button('Spätere', '', function () { shift(last.from.departureTimestamp + 60); }));
+    o.appendChild(tb);
+    i = el('div', 'row');
+    i.appendChild(button('Strecke merken', '', addFav));
+    o.appendChild(i);
+    o.appendChild(fixRow());
+    if (o.scrollIntoView) { o.scrollIntoView(true); }
+  }
+
+  function fixRow() {
+    var d = el('div', 'row');
+    d.appendChild(button('Andere Haltestelle wählen', '', chooseStops));
+    return d;
+  }
+
+  function chooseStops() {
+    var o = $('out'), id = ++reqId;
+    message('Suche Haltestellen ...');
+    function part(field, label, next) {
+      get('locations?type=station&query=' + encodeURIComponent(trim($(field).value)), function (d) {
+        var list = d.stations || [], n = 0, i;
+        if (id !== reqId) { return; }
+        if (field === 'from') { clear(o); }
+        o.appendChild(el('h2', '', label));
+        function add(name) {
+          var row = el('div', 'row'), b;
+          b = button(name, 'left', function () {
+            $(field).value = name;
+            b.style.fontWeight = 'bold';
+            b.firstChild.nodeValue = name + ' (übernommen)';
+          });
+          row.appendChild(b); o.appendChild(row);
+        }
+        for (i = 0; i < list.length && n < 5; i++) {
+          if (list[i].id && list[i].name) { add(list[i].name); n++; }
+        }
+        if (!n) { o.appendChild(el('div', '', 'Nichts Passendes gefunden.')); }
+        if (next) { next(); }
+      }, function (m) { if (id === reqId) { message(m); } });
+    }
+    part('from', 'Start', function () {
+      part('to', 'Ziel', function () {
+        var r = el('div', 'row');
+        r.appendChild(button('Verbindung suchen', 'main', search));
+        o.appendChild(r);
+      });
+    });
+  }
+
+  function addFav() {
+    var i, ok;
+    for (i = 0; i < favs.length; i++) {
+      if (favs[i][0] === current[0] && favs[i][1] === current[1]) { favs.splice(i, 1); break; }
+    }
+    favs.unshift(current);
+    favs = favs.slice(0, 8);
+    ok = save('favs', favs);
+    showFavs();
+    this.firstChild.nodeValue = ok ? 'Gemerkt' : 'Speichern geht hier nicht, bitte Lesezeichen setzen';
+  }
+
+  function showFavs() {
+    var o = $('favs'), i, tb;
+    clear(o);
+    if (!favs.length) { return; }
+    o.appendChild(el('h2', '', 'Gemerkte Strecken'));
+    function add(f) {
+      var tr = tb.insertRow(-1), c;
+      tr.insertCell(-1).appendChild(button(f[0] + ' - ' + f[1], 'left', function () {
+        $('from').value = f[0]; $('to').value = f[1];
+        when = null; arrival = false; showWhen(); search();
+      }));
+      c = tr.insertCell(-1); c.className = 'small';
+      c.appendChild(button('X', '', function () {
+        for (var k = 0; k < favs.length; k++) { if (favs[k] === f) { favs.splice(k, 1); break; } }
+        save('favs', favs); showFavs();
+      }));
+    }
+    for (i = 0; i < favs.length; i++) {
+      tb = el('table', 'row gap'); o.appendChild(tb); add(favs[i]);
+    }
+  }
+
+  function setSize(n) {
+    size = Math.max(14, Math.min(60, n));
+    document.body.style.fontSize = size + 'px';
+    save('size', size);
+  }
+
+  $('fminus').onclick = function () { setSize(size - 3); };
+  $('fplus').onclick = function () { setSize(size + 3); };
+  $('swap').onclick = function () { var a = $('from').value; $('from').value = $('to').value; $('to').value = a; };
+  $('mode').onclick = function () { arrival = !arrival; showWhen(); };
+  $('now').onclick = function () { when = null; showWhen(); };
+  $('form').onsubmit = function () { search(); return false; };
+  (function () {
+    var bs = document.getElementsByTagName('button'), i;
+    function bind(b, m) { b.onclick = function () { when = (when === null ? nowSec() : when) + m * 60; showWhen(); }; }
+    for (i = 0; i < bs.length; i++) {
+      if (bs[i].getAttribute('data-min')) { bind(bs[i], Number(bs[i].getAttribute('data-min'))); }
+    }
+  }());
+
+  setSize(Number(load('size', 20)) || 20);
+  favs = load('favs', []);
+  if (!(favs instanceof Array)) { favs = []; }
+  showWhen();
+  showFavs();
+  (function () {
+    var h = readHash();
+    if (h.von) { $('from').value = h.von; }
+    if (h.nach) { $('to').value = h.nach; }
+    if (h.von && h.nach) { search(); }
+  }());
+}());
+</script>
+</body>
+</html>
