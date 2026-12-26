@@ -30,8 +30,12 @@ button.left { text-align: left; padding-left: 0.6em; padding-right: 0.6em; }
 .det { border-top: 2px solid #000; padding: 0.5em 0.6em; }
 .leg { padding: 0.4em 0; border-bottom: 1px solid #000; }
 .leg:last-child { border-bottom: 0; }
-.leg td { vertical-align: top; }
-.t { width: 6.2em; font-weight: bold; white-space: nowrap; }
+.leg td { vertical-align: top; padding-top: 0.2em; padding-bottom: 0.2em; }
+.t { width: 6.4em; white-space: nowrap; }
+.s { border-left: 5px solid #000; padding-left: 0.6em; }
+.end td { font-weight: bold; }
+.next td { background: #000; color: #fff; }
+.line { padding: 0.2em 0 0.4em; }
 .p { width: 5em; text-align: right; white-space: nowrap; }
 .msg { border: 2px solid #000; padding: 0.6em; margin-top: 0.6em; }
 .foot { margin-top: 1em; font-size: 0.8em; }
@@ -44,6 +48,8 @@ button.left { text-align: left; padding-left: 0.6em; padding-right: 0.6em; }
   <td class="small"><button id="fplus" type="button">A+</button></td>
 </tr></table>
 
+<div id="detail" style="display:none"></div>
+<div id="home">
 <form id="form" action="#">
   <table class="row"><tr>
     <td>
@@ -69,7 +75,9 @@ button.left { text-align: left; padding-left: 0.6em; padding-right: 0.6em; }
 </form>
 
 <div id="out"></div>
+<div id="saved"></div>
 <div id="favs"></div>
+</div>
 <div class="foot">Daten: transport.opendata.ch. Ohne Gewähr.</div>
 
 <script>
@@ -84,6 +92,11 @@ button.left { text-align: left; padding-left: 0.6em; padding-right: 0.6em; }
   var favs = [];
   var reqId = 0;
   var current = null;
+  var saved = [];         // gespeicherte Verbindungen
+  var open = null;        // gerade einzeln angezeigte Verbindung
+  var openBusy = false;
+  var openNote = '';
+  var REFRESH = 120;      // Sekunden; schont das Tageslimit des Dienstes
 
   function $(id) { return document.getElementById(id); }
   function el(tag, cls, text) {
@@ -163,9 +176,11 @@ button.left { text-align: left; padding-left: 0.6em; padding-right: 0.6em; }
       (arrival ? 'Ankunft bis: ' : 'Abfahrt ab: ') + (when === null ? 'jetzt' : dayText(when) + ' ' + clock(when))));
   }
 
-  function setHash(f, t) {
-    // Strecke steht in der Adresse: als Lesezeichen speicherbar.
-    try { history.replaceState(null, '', '#von=' + encodeURIComponent(f) + '&nach=' + encodeURIComponent(t)); } catch (e) {}
+  function setHash(f, t, c) {
+    // Strecke (und Verbindung) steht in der Adresse: übersteht Neuladen, als Lesezeichen speicherbar.
+    var h = '#von=' + encodeURIComponent(f) + '&nach=' + encodeURIComponent(t);
+    if (c) { h += '&ab=' + c.dep + '&key=' + encodeURIComponent(c.key); }
+    try { history.replaceState(null, '', h); } catch (e) {}
   }
   function readHash() {
     var parts = location.hash.replace(/^#/, '').split('&'), r = {}, i, kv;
@@ -189,76 +204,238 @@ button.left { text-align: left; padding-left: 0.6em; padding-right: 0.6em; }
     id = ++reqId;
     message('Suche läuft ...');
     get(q, function (d) {
-      if (id === reqId) { render(d.connections || [], f, t); }
+      if (id === reqId) { render(slimAll(d, f, t), f, t); }
     }, function (m) {
       if (id === reqId) { message(m); }
     });
   }
 
-  function timeOf(stop, which) {
-    return clock(stop[which + 'Timestamp']) + (stop.delay > 0 ? ' +' + stop.delay : '');
-  }
-  function platform(stop) {
-    var p = (stop.prognosis && stop.prognosis.platform) || stop.platform;
-    return p ? (/^\d/.test(p) ? 'Gl. ' : 'Kante ') + p : '';
-  }
-  function duration(s) {
-    var m = /^(\d+)d(\d+):(\d+)/.exec(s || ''), h;
-    if (!m) { return ''; }
-    h = Number(m[1]) * 24 + Number(m[2]);
-    return (h ? h + ' Std ' : '') + Number(m[3]) + ' Min';
+  // "2026-12-26T13:40:00+0100" selbst lesen: alte Browser verstehen +0100 nicht.
+  function iso(t) {
+    var m = /^(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+)([+-])(\d\d):?(\d\d)$/.exec(t || '');
+    if (!m) { return null; }
+    return Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 1000 -
+      (m[7] === '-' ? -1 : 1) * (m[8] * 3600 + m[9] * 60);
   }
   function lineName(j) {
     var c = j.category || '', n = (j.number || '').replace(/^0+(?=\d)/, '');
     return trim(c + ' ' + n) || j.name || 'Fahrt';
   }
 
-  function stopRow(stop, which) {
-    var tb = el('table'), tr = tb.insertRow(-1), c;
-    c = tr.insertCell(-1); c.className = 't'; c.appendChild(document.createTextNode(timeOf(stop, which)));
-    c = tr.insertCell(-1); c.appendChild(document.createTextNode(stop.station.name || ''));
-    c = tr.insertCell(-1); c.className = 'p'; c.appendChild(document.createTextNode(platform(stop)));
-    return tb;
+  // Antwort auf das Nötige kürzen, damit sie auch gespeichert werden kann.
+  // Halt: n Name, a/d Ankunft/Abfahrt laut Fahrplan, al/dl Verspätung in Minuten, p Gleis
+  function late(stop, which, plan) {
+    var real = iso(stop.prognosis && stop.prognosis[which]);
+    if (plan === null) { return 0; }
+    return real !== null ? Math.round((real - plan) / 60) : (stop.delay || 0);
+  }
+  function slimStop(x) {
+    var a = x.arrivalTimestamp || iso(x.arrival), d = x.departureTimestamp || iso(x.departure);
+    return {
+      n: (x.station && x.station.name) || '', a: a, d: d,
+      al: late(x, 'arrival', a), dl: late(x, 'departure', d),
+      p: (x.prognosis && x.prognosis.platform) || x.platform || ''
+    };
+  }
+  function slim(c, f, t) {
+    var r = { f: f, t: t, from: slimStop(c.from), to: slimStop(c.to), legs: [], at: nowSec() }, keys = [], i, k, s, st, x;
+    for (i = 0; i < c.sections.length; i++) {
+      s = c.sections[i];
+      if (s.journey) {
+        st = [slimStop(s.departure)];
+        for (k = 1; k < (s.journey.passList || []).length - 1; k++) {
+          x = slimStop(s.journey.passList[k]);
+          if (x.n && (x.a || x.d)) { st.push(x); }
+        }
+        st.push(slimStop(s.arrival));
+        st[0].a = null; st[st.length - 1].d = null;
+        r.legs.push({ line: lineName(s.journey), dir: s.journey.to || '', stops: st });
+        keys.push(lineName(s.journey) + '@' + st[0].d);
+      } else {
+        r.legs.push({
+          walk: s.walk && s.walk.duration ? Math.round(s.walk.duration / 60) : 0,
+          dir: (s.arrival && s.arrival.station && s.arrival.station.name) || ''
+        });
+      }
+    }
+    r.dep = r.from.d; r.arr = r.to.a;
+    r.key = keys.join(',') || 'Fussweg@' + r.dep;
+    return r;
+  }
+  function slimAll(d, f, t) {
+    var list = d.connections || [], r = [], i;
+    for (i = 0; i < list.length; i++) { r.push(slim(list[i], f, t)); }
+    return r;
+  }
+
+  function timeText(sec, delay) { return clock(sec) + (delay > 0 ? ' +' + delay : ''); }
+  function platform(p) { return p ? (/^\d/.test(p) ? 'Gl. ' : 'Kante ') + p : ''; }
+  function duration(sec) {
+    var m = Math.round(sec / 60), h = Math.floor(m / 60);
+    return (h ? h + ' Std ' : '') + (m % 60) + ' Min';
+  }
+  function rides(c) {
+    var r = [], i;
+    for (i = 0; i < c.legs.length; i++) { if (c.legs[i].stops) { r.push(c.legs[i]); } }
+    return r;
+  }
+
+  function connection(c, showDay, fn) {
+    var box = el('div', 'conn'), b = button(null, '', fn), tb = el('table'), tr, cell, r = rides(c), lines = [], i;
+    for (i = 0; i < r.length; i++) { lines.push(r[i].line); }
+    if (showDay) { b.appendChild(el('div', '', c.from.n + ' - ' + c.to.n + ', ' + dayText(c.dep))); }
+    tr = tb.insertRow(-1);
+    cell = tr.insertCell(-1); cell.className = 'times';
+    cell.appendChild(document.createTextNode(timeText(c.dep, c.from.dl) + ' - ' + timeText(c.arr, c.to.al)));
+    cell = tr.insertCell(-1); cell.className = 'right';
+    cell.appendChild(document.createTextNode(platform(c.from.p)));
+    b.appendChild(tb);
+    b.appendChild(el('div', '', duration(c.arr - c.dep) + ', ' +
+      (r.length > 1 ? (r.length - 1) + 'x umsteigen' : 'direkt') + ', ' + (lines.join(', ') || 'Fussweg')));
+    box.appendChild(b);
+    return box;
+  }
+
+  // Nächster Halt: der erste, dessen erwartete Zeit noch kommt. Vor der Abfahrt keiner.
+  function nextStop(c) {
+    var now = nowSec(), r = rides(c), i, k, s;
+    if (!r.length || now < r[0].stops[0].d + r[0].stops[0].dl * 60) { return null; }
+    for (i = 0; i < r.length; i++) {
+      for (k = 0; k < r[i].stops.length; k++) {
+        s = r[i].stops[k];
+        if ((s.a ? s.a + s.al * 60 : s.d + s.dl * 60) > now) { return s; }
+      }
+    }
+    return null;
+  }
+
+  function stopRow(tb, s, end, next) {
+    var tr = tb.insertRow(-1), c = tr.insertCell(-1);
+    tr.className = (end ? 'end' : '') + (next ? ' next' : '');
+    c.className = 't';
+    if (s.a) { c.appendChild(el('div', '', timeText(s.a, s.al))); }
+    if (s.d && (!s.a || s.d !== s.a || s.dl !== s.al)) { c.appendChild(el('div', '', timeText(s.d, s.dl))); }
+    c = tr.insertCell(-1); c.className = 's'; c.appendChild(document.createTextNode(s.n));
+    c = tr.insertCell(-1); c.className = 'p'; c.appendChild(document.createTextNode(platform(s.p)));
   }
 
   function details(c) {
-    var box = el('div', 'det'), i, s, leg, mins;
-    for (i = 0; i < c.sections.length; i++) {
-      s = c.sections[i];
-      leg = el('div', 'leg');
-      if (s.journey) {
-        leg.appendChild(stopRow(s.departure, 'departure'));
-        leg.appendChild(el('div', '', lineName(s.journey) + (s.journey.to ? ' Richtung ' + s.journey.to : '')));
-        leg.appendChild(stopRow(s.arrival, 'arrival'));
+    var box = el('div', 'conn det'), next = nextStop(c), i, k, l, leg, tb, prev = null, gap;
+    for (i = 0; i < c.legs.length; i++) {
+      l = c.legs[i];
+      if (l.stops) {
+        if (prev) {
+          gap = Math.round((l.stops[0].d - prev.a) / 60) + l.stops[0].dl - prev.al;
+          box.appendChild(el('div', 'leg', gap < 0 ? 'Achtung: Anschluss laut Prognose verpasst'
+                                                   : 'Umsteigezeit: ' + gap + ' Min'));
+        }
+        leg = el('div', 'leg');
+        leg.appendChild(el('div', 'line', l.line + (l.dir ? ' Richtung ' + l.dir : '')));
+        tb = el('table');
+        for (k = 0; k < l.stops.length; k++) {
+          stopRow(tb, l.stops[k], k === 0 || k === l.stops.length - 1, l.stops[k] === next);
+        }
+        leg.appendChild(tb);
+        prev = l.stops[l.stops.length - 1];
       } else {
-        mins = s.walk && s.walk.duration ? Math.round(s.walk.duration / 60) : 0;
-        leg.appendChild(el('div', '', 'Fussweg' + (mins ? ' ' + mins + ' Min' : '') +
-          (s.arrival && s.arrival.station && s.arrival.station.name ? ' bis ' + s.arrival.station.name : '')));
+        leg = el('div', 'leg', 'Fussweg' + (l.walk ? ' ' + l.walk + ' Min' : '') + (l.dir ? ' bis ' + l.dir : ''));
       }
       box.appendChild(leg);
     }
     return box;
   }
 
-  function connection(c) {
-    var box = el('div', 'conn'), b = button(null, '', null), tb = el('table'), tr, cell, lines = [], i, det = null;
-    for (i = 0; i < c.sections.length; i++) {
-      if (c.sections[i].journey) { lines.push(lineName(c.sections[i].journey)); }
+  function savedIndex(key) {
+    for (var i = 0; i < saved.length; i++) { if (saved[i].key === key) { return i; } }
+    return -1;
+  }
+  function isLive(c) {
+    var now = nowSec();
+    return now > c.dep - 3600 && now < c.arr + c.to.al * 60 + 300;
+  }
+
+  function showDetail() {
+    var o = $('detail'), c = open, tb, tr, row, isSaved = savedIndex(c.key) >= 0;
+    clear(o);
+    tb = el('table', 'row gap'); tr = tb.insertRow(-1);
+    tr.insertCell(-1).appendChild(button('Zurück', '', closeDetail));
+    tr.insertCell(-1).appendChild(button(openBusy ? 'Lädt ...' : 'Aktualisieren', '', refresh));
+    o.appendChild(tb);
+    o.appendChild(el('h2', '', c.from.n + ' - ' + c.to.n));
+    o.appendChild(el('div', 'times', timeText(c.dep, c.from.dl) + ' - ' + timeText(c.arr, c.to.al)));
+    o.appendChild(el('div', '', dayText(c.dep) + ', ' + duration(c.arr - c.dep)));
+    o.appendChild(el('div', '', 'Stand ' + (isoDay(c.at) === isoDay(nowSec()) ? '' : dayText(c.at) + ' ') + clock(c.at) +
+      (isLive(c) ? ', wird alle ' + REFRESH / 60 + ' Min erneuert' : '')));
+    if (openNote) { o.appendChild(el('div', 'msg', openNote)); }
+    o.appendChild(details(c));
+    row = el('div', 'row');
+    row.appendChild(button(isSaved ? 'Gespeicherte Verbindung löschen' : 'Verbindung speichern', isSaved ? '' : 'main', toggleSaved));
+    o.appendChild(row);
+  }
+
+  function openDetail(c) {
+    reqId++;
+    open = c; openBusy = false; openNote = '';
+    setHash(c.f, c.t, c);
+    $('home').style.display = 'none';
+    $('detail').style.display = 'block';
+    showDetail();
+    window.scrollTo(0, 0);
+    if (nowSec() - c.at > 60) { refresh(); }
+  }
+  function closeDetail() {
+    setHash(open.f, open.t);
+    open = null;
+    $('detail').style.display = 'none';
+    $('home').style.display = 'block';
+    showSaved();
+    if ($('out').firstChild) { $('out').scrollIntoView(true); } else { window.scrollTo(0, 0); }
+  }
+
+  function connPath(f, t, dep) {
+    return 'connections?from=' + encodeURIComponent(f) + '&to=' + encodeURIComponent(t) +
+      '&date=' + isoDay(dep) + '&time=' + clock(dep) + '&limit=6';
+  }
+  function findKey(list, key) {
+    for (var i = 0; i < list.length; i++) { if (list[i].key === key) { return list[i]; } }
+    return null;
+  }
+  function refresh() {
+    var c = open;
+    if (!c || openBusy) { return; }
+    openBusy = true;
+    showDetail();
+    function finish(note) {
+      if (!open || open.key !== c.key) { return; }
+      openBusy = false; openNote = note; showDetail();
     }
-    tr = tb.insertRow(-1);
-    cell = tr.insertCell(-1); cell.className = 'times';
-    cell.appendChild(document.createTextNode(timeOf(c.from, 'departure') + ' - ' + timeOf(c.to, 'arrival')));
-    cell = tr.insertCell(-1); cell.className = 'right';
-    cell.appendChild(document.createTextNode(platform(c.from)));
-    b.appendChild(tb);
-    b.appendChild(el('div', '', duration(c.duration) + ', ' +
-      (c.transfers ? c.transfers + 'x umsteigen' : 'direkt')));
-    b.appendChild(el('div', '', lines.join(', ') || 'Fussweg'));
-    b.onclick = function () {
-      if (det) { box.removeChild(det); det = null; } else { det = details(c); box.appendChild(det); }
-    };
-    box.appendChild(b);
-    return box;
+    get(connPath(c.f, c.t, c.dep), function (d) {
+      var n = findKey(slimAll(d, c.f, c.t), c.key), i;
+      if (n) {
+        i = savedIndex(c.key);
+        if (i >= 0) { saved[i] = n; save('conns', saved); }
+        if (open && open.key === c.key) { open = n; }
+      }
+      finish(n ? '' : 'Der Fahrplandienst liefert diese Verbindung nicht mehr. Du siehst den letzten bekannten Stand.');
+    }, function (m) { finish(m + ' Du siehst den letzten bekannten Stand.'); });
+  }
+
+  function toggleSaved() {
+    var i = savedIndex(open.key);
+    if (i >= 0) { saved.splice(i, 1); } else {
+      saved.push(open);
+      saved.sort(function (a, b) { return a.dep - b.dep; });
+    }
+    openNote = save('conns', saved) ? '' : 'Dauerhaft speichern geht in diesem Browser nicht. Setze stattdessen ein Lesezeichen auf diese Seite.';
+    showDetail();
+  }
+  function showSaved() {
+    var o = $('saved'), i;
+    clear(o);
+    if (!saved.length) { return; }
+    o.appendChild(el('h2', '', 'Gespeicherte Verbindungen'));
+    function add(c) { o.appendChild(connection(c, true, function () { openDetail(c); })); }
+    for (i = 0; i < saved.length; i++) { add(saved[i]); }
   }
 
   function shift(sec) { when = sec; arrival = false; showWhen(); search(); }
@@ -271,14 +448,15 @@ button.left { text-align: left; padding-left: 0.6em; padding-right: 0.6em; }
       o.appendChild(fixRow());
       return;
     }
+    function add(c) { o.appendChild(connection(c, false, function () { openDetail(c); })); }
     first = list[0]; last = list[list.length - 1];
-    current = [first.from.station.name || f, first.to.station.name || t];
+    current = [first.from.n || f, first.to.n || t];
     o.appendChild(el('h2', '', current[0] + ' - ' + current[1]));
-    o.appendChild(el('div', '', dayText(first.from.departureTimestamp) + ' (antippen für Details)'));
-    for (i = 0; i < list.length; i++) { o.appendChild(connection(list[i])); }
+    o.appendChild(el('div', '', dayText(first.dep) + ' (antippen für Details)'));
+    for (i = 0; i < list.length; i++) { add(list[i]); }
     tb = el('table', 'row gap'); tr = tb.insertRow(-1);
-    tr.insertCell(-1).appendChild(button('1 Std früher', '', function () { shift(first.from.departureTimestamp - 3600); }));
-    tr.insertCell(-1).appendChild(button('Spätere', '', function () { shift(last.from.departureTimestamp + 60); }));
+    tr.insertCell(-1).appendChild(button('1 Std früher', '', function () { shift(first.dep - 3600); }));
+    tr.insertCell(-1).appendChild(button('Spätere', '', function () { shift(last.dep + 60); }));
     o.appendChild(tb);
     i = el('div', 'row');
     i.appendChild(button('Strecke merken', '', addFav));
@@ -384,13 +562,36 @@ button.left { text-align: left; padding-left: 0.6em; padding-right: 0.6em; }
   setSize(Number(load('size', 20)) || 20);
   favs = load('favs', []);
   if (!(favs instanceof Array)) { favs = []; }
-  showWhen();
-  showFavs();
+  saved = load('conns', []);
+  if (!(saved instanceof Array)) { saved = []; }
+  // Einen Tag nach der Ankunft aufräumen.
   (function () {
-    var h = readHash();
+    var keep = [], i;
+    for (i = 0; i < saved.length; i++) { if (saved[i].arr > nowSec() - 86400) { keep.push(saved[i]); } }
+    if (keep.length !== saved.length) { saved = keep; save('conns', saved); }
+  }());
+  showWhen();
+  showSaved();
+  showFavs();
+  setInterval(function () {
+    if (open && !document.hidden && isLive(open) && nowSec() - open.at >= REFRESH - 5) { refresh(); }
+  }, REFRESH * 1000);
+  (function () {
+    var h = readHash(), i, id;
     if (h.von) { $('from').value = h.von; }
     if (h.nach) { $('to').value = h.nach; }
-    if (h.von && h.nach) { search(); }
+    if (!h.von || !h.nach) { return; }
+    if (!(Number(h.ab) > 0) || !h.key) { search(); return; }
+    i = savedIndex(h.key);
+    if (i >= 0) { openDetail(saved[i]); return; }
+    id = ++reqId;
+    message('Verbindung wird geladen ...');
+    get(connPath(h.von, h.nach, Number(h.ab)), function (d) {
+      var c = findKey(slimAll(d, h.von, h.nach), h.key);
+      if (id !== reqId) { return; }
+      clear($('out'));
+      if (c) { openDetail(c); } else { message('Diese Verbindung wurde nicht mehr gefunden.'); }
+    }, function (m) { if (id === reqId) { message(m); } });
   }());
 }());
 </script>
